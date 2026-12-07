@@ -54,7 +54,7 @@ CATEGORY_KEYWORDS = {
     "健身房": ["健身房", "游泳", "健身"],
     "超市": ["超市", "便利店", "小卖部"],
     "银行": ["银行", "ATM", "存取款"],
-    "充电站": ["充电桩", "充电站", "加油站"],
+    "充电站": ["充电桩", "充电站"],
     "桌游": ["桌游", "剧本杀", "密室逃脱"],
     "台球": ["台球", "桌球"],
     "理发": ["理发", "美发"],
@@ -652,7 +652,8 @@ def score_evidence(req, candidate_lines):
         score += 10
     if any(a in text for a in expand_anchors(req["origin"])):
         score += 10
-    if any(x in text for x in ["NO_EXACT_HIT", "bestHit: none", "none"]):
+    lowered = text.casefold()
+    if "no_exact_hit" in lowered or re.search(r"\bbesthit\s*:\s*none\b", lowered):
         score -= 10
     return max(0, min(100, score))
 
@@ -843,6 +844,8 @@ def _execution_status(poi_result, search_runs, enriched_pois=None):
             web_states.append("error")
         elif run.get("partial"):
             web_states.append("partial")
+        elif run.get("count") is None:
+            web_states.append("partial")
         elif run.get("count") == 0:
             web_states.append("empty")
         else:
@@ -911,7 +914,7 @@ def _assess_bundle_quality(bundles, req):
     }
 
 
-def _specialty_fallback_run(req):
+def _specialty_fallback_run(req, poi_candidates=None):
     """Run specialty provider fallback. Returns a pseudo-run dict or None."""
     from providers import search_maoyan_cinema_halls, SPECIAL_HALL_KEYWORDS
 
@@ -935,30 +938,84 @@ def _specialty_fallback_run(req):
             special_types.append(hall_key)
 
     if not special_types:
-        special_types = ["4DX", "D-BOX", "IMAX", "杜比"]
+        return None
+
+    def normalize_place_text(value):
+        return re.sub(r"[\W_]+", "", str(value or "").casefold())
+
+    radius_m = req.get("radius_m", 3000)
+    local_places = set()
+    for poi in poi_candidates or []:
+        if not isinstance(poi, dict):
+            continue
+        try:
+            distance_m = float(poi.get("distance_m"))
+            requested_radius = float(radius_m)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not (math.isfinite(distance_m) and math.isfinite(requested_radius)):
+            continue
+        if distance_m < 0 or requested_radius < 0 or distance_m > requested_radius:
+            continue
+        name = normalize_place_text(poi.get("name"))
+        address = normalize_place_text(poi.get("address"))
+        if name and address:
+            local_places.add((name, address))
+    if not local_places:
+        return None
 
     try:
-        result = search_maoyan_cinema_halls(city_name, special_types, max_cinemas=80)
-        cinemas = result.get("cinemas", [])
+        result = search_maoyan_cinema_halls(city_name, special_types, max_cinemas=500)
     except Exception:
-        return None
+        result = {"cinemas": [], "partial": False, "error": "provider_failed"}
 
-    if not cinemas:
-        return None
+    if not isinstance(result, dict):
+        result = {"cinemas": [], "partial": False, "error": "invalid_response"}
+    cinemas = result.get("cinemas", [])
+    if not isinstance(cinemas, list):
+        cinemas = []
 
-    lines = []
-    lines.append(f"Title: 猫眼专项查询 {city_name} 电影院 {' '.join(special_types)}")
+    def matches_local_place(cinema):
+        name = normalize_place_text(cinema.get("name"))
+        address = normalize_place_text(cinema.get("address"))
+        if not name or not address:
+            return False
+        for local_name, local_address in local_places:
+            if name != local_name:
+                continue
+            if address == local_address:
+                return True
+            shorter, longer = sorted((address, local_address), key=len)
+            if len(shorter) >= 10 and shorter in longer:
+                return True
+        return False
+
+    nearby_cinemas = [
+        cinema for cinema in cinemas
+        if isinstance(cinema, dict)
+        and matches_local_place(cinema)
+    ]
+
+    lines = [f"Title: 猫眼专项查询 {city_name} 电影院 {' '.join(special_types)}，半径 {radius_m}m"]
     lines.append(f"URL: https://m.maoyan.com/cinemas?cityName={urllib.parse.quote(city_name)}")
-    for c in cinemas:
+    for c in nearby_cinemas:
         hall_str = ", ".join(c.get("hall_types", []))
         addr = c.get("address", "")
         lines.append(f"Title: {c['name']} ({hall_str})")
         if addr:
             lines.append(f"{c['name']} {addr} 影厅: {hall_str} 电影院 看电影 影院 {city_name}")
 
+    error = result.get("error")
+    partial = bool(result.get("partial"))
+    if error:
+        lines.append(f"猫眼查询状态：{error}")
+
     return {
-        "query": f"猫眼专项: {origin} 电影院",
-        "ok": True,
+        "query": f"猫眼专项: {origin} 电影院 {' '.join(special_types)} 半径 {radius_m}m",
+        "ok": not error or partial,
+        "count": len(nearby_cinemas),
+        "partial": partial,
+        "error": error,
         "output": "\n".join(lines),
         "provider": "maoyan",
     }
@@ -1376,7 +1433,7 @@ def main(argv=None):
     quality = _assess_bundle_quality(pre_bundles, req)
     if quality["need_fallback"] and not args.poi_only and poi_result.get("error") != "origin_required":
         print(f"   ⚠️ Evidence {quality['quality']} ({'; '.join(quality['reasons'])}), specialty fallback...", file=sys.stderr, flush=True)
-        fb = _specialty_fallback_run(req)
+        fb = _specialty_fallback_run(req, poi_candidates)
         if fb:
             runs.insert(0, fb)
     print("⏳ 决策 + 交通详情...", file=sys.stderr, flush=True)

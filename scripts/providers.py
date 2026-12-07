@@ -110,10 +110,12 @@ AMAP_CATEGORY_KEYWORDS = {
 }
 
 # Maoyan cinema API
+# City ID 13 was assigned to both Wuhan and Xiamen in the old static table.
+# Leave both to the exact-name lookup until each ID is verified independently.
 MAOYAN_CITY_MAP = {
     "天津": 40, "北京": 1, "上海": 10, "广州": 20, "深圳": 17,
-    "成都": 7, "重庆": 3, "杭州": 18, "武汉": 13, "南京": 9,
-    "西安": 8, "长沙": 14, "苏州": 22, "郑州": 15, "厦门": 13,
+    "成都": 7, "重庆": 3, "杭州": 18, "南京": 9,
+    "西安": 8, "长沙": 14, "苏州": 22, "郑州": 15,
     "福州": 26, "青岛": 24, "大连": 28, "沈阳": 27, "昆明": 30,
 }
 MAOYAN_CINEMA_LIST_URL = "https://m.maoyan.com/ajax/cinemaList"
@@ -276,11 +278,20 @@ def _origin_candidate_score(origin_name: str, candidate: dict):
 
 
 def _normalize_text_poi(poi: dict):
+    if not isinstance(poi, dict):
+        return None
+    location = poi.get("location")
+    if not isinstance(location, str) or "," not in location:
+        return None
+    lon_text, lat_text = location.split(",", 1)
+    if not valid_coordinates(lat_text, lon_text):
+        return None
+
     return {
         "id": poi.get("id"),
         "name": poi.get("name"),
-        "lat": float((poi.get("location") or ",").split(",")[1]),
-        "lon": float((poi.get("location") or ",").split(",")[0]),
+        "lat": float(lat_text),
+        "lon": float(lon_text),
         "display_name": poi.get("address") or poi.get("name"),
         "type": poi.get("type", ""),
         "typecode": poi.get("typecode", ""),
@@ -343,10 +354,9 @@ def _resolve_origin_via_amap_search(name):
         }
         text_data = _http_get_json(AMAP_TEXT_SEARCH_URL, params=text_params, timeout=12)
         for poi in text_data.get("pois", [])[:10]:
-            location = poi.get("location") or ""
-            if "," not in location:
-                continue
-            candidates.append(_normalize_text_poi(poi))
+            normalized = _normalize_text_poi(poi)
+            if normalized:
+                candidates.append(normalized)
     except Exception:
         pass
 
@@ -881,15 +891,42 @@ def _maoyan_http_get(url, params=None, timeout=15):
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def _normalize_maoyan_city_name(city_name):
+    normalized = _normalize_place_key(city_name)
+    return re.sub(r"(特别行政区|自治区|自治州|地区|市)$", "", normalized)
+
+
 def _maoyan_city_id(city_name):
-    for key, cid in MAOYAN_CITY_MAP.items():
-        if key in (city_name or ""):
-            return cid
+    requested = _normalize_maoyan_city_name(city_name)
+    if not requested:
+        return None
+
+    static_matches = [
+        (key, city_id)
+        for key, city_id in MAOYAN_CITY_MAP.items()
+        if _normalize_maoyan_city_name(key) in requested
+    ]
+    static_matches.sort(key=lambda item: len(item[0]), reverse=True)
+    for _, city_id in static_matches:
+        if sum(1 for mapped_id in MAOYAN_CITY_MAP.values() if mapped_id == city_id) == 1:
+            return city_id
+
     try:
         data = _maoyan_http_get("https://m.maoyan.com/ajax/search", {"kw": city_name or "", "cityId": "0", "stype": "0"})
-        cities = (data.get("data") or {}).get("city") or []
-        if cities:
-            return cities[0].get("id")
+        cities = ((data or {}).get("data") or {}).get("city") or []
+        if isinstance(cities, dict):
+            cities = [cities]
+        if not isinstance(cities, list):
+            return None
+        for city in cities:
+            if not isinstance(city, dict):
+                continue
+            candidate_name = next(
+                (city.get(field) for field in ("name", "nm", "cityName", "city_name") if city.get(field)),
+                "",
+            )
+            if _normalize_maoyan_city_name(candidate_name) == requested and city.get("id") not in (None, ""):
+                return city["id"]
     except Exception:
         pass
     return None
@@ -900,29 +937,58 @@ def search_maoyan_cinema_halls(city_name, special_hall_types=None, max_cinemas=1
     Returns dict with city_name, cinemas list (name, address, lat, lon, hall_types)."""
     if special_hall_types is None:
         special_hall_types = list(SPECIAL_HALL_KEYWORDS.keys())
+    try:
+        scan_limit = max(0, int(max_cinemas))
+    except (TypeError, ValueError, OverflowError):
+        return {"city_name": city_name, "cinemas": [], "city_id": None, "partial": False,
+                "scanned_cinemas": 0, "total_cinemas": 0, "error": "invalid_scan_limit"}
 
     city_id = _maoyan_city_id(city_name)
     if not city_id:
-        return {"city_name": city_name, "cinemas": [], "error": "city_not_found"}
+        return {"city_name": city_name, "cinemas": [], "city_id": None, "partial": False,
+                "scanned_cinemas": 0, "total_cinemas": 0, "error": "city_not_found"}
 
     all_cinemas = []
     offset = 0
+    records_scanned = 0
     FETCH_CAP = 500
-    while len(all_cinemas) < FETCH_CAP:
+    PAGE_LIMIT = 20
+    partial = False
+    error = None
+    while records_scanned < FETCH_CAP:
+        page_limit = min(PAGE_LIMIT, FETCH_CAP - records_scanned)
         try:
             data = _maoyan_http_get(MAOYAN_CINEMA_LIST_URL,
-                                    {"cityId": str(city_id), "offset": str(offset), "limit": "20"},
+                                    {"cityId": str(city_id), "offset": str(offset), "limit": str(page_limit)},
                                     timeout=15)
-            cinemas = data.get("cinemas", [])
-            if not cinemas:
-                break
-            all_cinemas.extend(cinemas)
-            offset += 20
         except Exception:
+            partial = True
+            error = "fetch_failed"
+            break
+        if not isinstance(data, dict) or not isinstance(data.get("cinemas"), list):
+            partial = True
+            error = "invalid_response"
+            break
+        cinemas = data["cinemas"]
+        if not cinemas:
+            break
+        all_cinemas.extend(cinema for cinema in cinemas if isinstance(cinema, dict))
+        records_scanned += len(cinemas)
+        offset += len(cinemas)
+        if len(cinemas) < page_limit:
             break
 
+    if records_scanned >= FETCH_CAP:
+        partial = True
+        error = error or "fetch_cap_reached"
+
+    cinemas_to_scan = all_cinemas[:scan_limit]
+    if len(all_cinemas) > scan_limit:
+        partial = True
+        error = error or "scan_limit_reached"
+
     results = []
-    for cinema in all_cinemas[:max_cinemas]:
+    for cinema in cinemas_to_scan:
         tag = cinema.get("tag", {})
         hall_types_raw = tag.get("hallType", []) if isinstance(tag, dict) else []
         if not hall_types_raw and isinstance(tag, dict):
@@ -947,21 +1013,34 @@ def search_maoyan_cinema_halls(city_name, special_hall_types=None, max_cinemas=1
 
         cinema_name = cinema.get("nm", "")
         cinema_addr = cinema.get("addr", "")
-        cinema_lat = cinema.get("lat")
-        cinema_lng = cinema.get("lng")
+        try:
+            cinema_lat = float(cinema["lat"]) if cinema.get("lat") not in (None, "") else None
+            cinema_lng = float(cinema["lng"]) if cinema.get("lng") not in (None, "") else None
+        except (TypeError, ValueError, OverflowError):
+            cinema_lat = cinema_lng = None
+        if not valid_coordinates(cinema_lat, cinema_lng):
+            cinema_lat = cinema_lng = None
 
         results.append({
             "name": cinema_name,
             "address": cinema_addr,
-            "lat": float(cinema_lat) if cinema_lat else None,
-            "lon": float(cinema_lng) if cinema_lng else None,
+            "lat": cinema_lat,
+            "lon": cinema_lng,
             "hall_types": mapped,
             "hall_types_raw": hall_types_raw,
             "maoyan_id": cinema.get("id"),
             "provider": "maoyan",
         })
 
-    return {"city_name": city_name, "cinemas": results, "city_id": city_id, "error": None}
+    return {
+        "city_name": city_name,
+        "cinemas": results,
+        "city_id": city_id,
+        "partial": partial,
+        "scanned_cinemas": len(cinemas_to_scan),
+        "total_cinemas": records_scanned,
+        "error": error,
+    }
 
 
 def _map_hall_types(hall_types_raw, target_types):

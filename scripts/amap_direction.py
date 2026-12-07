@@ -390,6 +390,21 @@ def get_transit_time(origin_lng: float, origin_lat: float,
     duration_sec = int(best.get("duration", 0))
     duration_min = duration_sec / 60
     segments = len(best.get("segments", []))
+
+    has_subway = False
+    for segment in _normalize_list(best.get("segments", [])):
+        if not isinstance(segment, dict):
+            continue
+        bus = _normalize_dict(segment.get("bus", {}))
+        for line in _normalize_list(bus.get("buslines", [])):
+            if not isinstance(line, dict):
+                continue
+            line_type = str(line.get("type", ""))
+            if "地铁" in line_type or "subway" in line_type.lower():
+                has_subway = True
+                break
+        if has_subway:
+            break
     
     # Calculate accessibility score (100 for 0 min, linear decrease)
     score = max(0, min(100, round(100 - duration_min * 2, 1)))
@@ -408,11 +423,7 @@ def get_transit_time(origin_lng: float, origin_lat: float,
         "segments": segments,
         "data_source": "amap_direction",
         "observed_at": datetime.now(timezone.utc).isoformat(),
-        "has_subway": any(
-            "地铁" in str(line.get("type", "")) or "subway" in str(line.get("type", "")).lower()
-            for segment in best.get("segments", [])
-            for line in ((segment.get("bus") or {}).get("buslines") or [])
-        ),
+        "has_subway": has_subway,
     }
 
 
