@@ -904,9 +904,8 @@ def _maoyan_city_id(city_name):
     static_matches = [
         (key, city_id)
         for key, city_id in MAOYAN_CITY_MAP.items()
-        if _normalize_maoyan_city_name(key) in requested
+        if _normalize_maoyan_city_name(key) == requested
     ]
-    static_matches.sort(key=lambda item: len(item[0]), reverse=True)
     for _, city_id in static_matches:
         if sum(1 for mapped_id in MAOYAN_CITY_MAP.values() if mapped_id == city_id) == 1:
             return city_id
@@ -962,11 +961,11 @@ def search_maoyan_cinema_halls(city_name, special_hall_types=None, max_cinemas=1
                                     {"cityId": str(city_id), "offset": str(offset), "limit": str(page_limit)},
                                     timeout=15)
         except Exception:
-            partial = True
+            partial = records_scanned > 0
             error = "fetch_failed"
             break
         if not isinstance(data, dict) or not isinstance(data.get("cinemas"), list):
-            partial = True
+            partial = records_scanned > 0
             error = "invalid_response"
             break
         cinemas = data["cinemas"]

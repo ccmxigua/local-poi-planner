@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -653,7 +654,9 @@ def score_evidence(req, candidate_lines):
     if any(a in text for a in expand_anchors(req["origin"])):
         score += 10
     lowered = text.casefold()
-    if "no_exact_hit" in lowered or re.search(r"\bbesthit\s*:\s*none\b", lowered):
+    if re.search(r"(?<![a-z0-9_])no_exact_hit(?![a-z0-9_])", lowered) or re.search(
+        r"(?<![a-z0-9_])besthit\s*[:：]\s*none(?![a-z0-9_])", lowered
+    ):
         score -= 10
     return max(0, min(100, score))
 
@@ -932,9 +935,21 @@ def _specialty_fallback_run(req, poi_candidates=None):
     city_name = city_match.group(1)
 
     query_text = req.get("query", "")
+    lowered_query = query_text.casefold()
     special_types = []
     for hall_key in SPECIAL_HALL_KEYWORDS:
-        if any(kw.lower() in query_text.lower() for kw in SPECIAL_HALL_KEYWORDS[hall_key]):
+        matched = False
+        for keyword in SPECIAL_HALL_KEYWORDS[hall_key]:
+            lowered_keyword = keyword.casefold()
+            if lowered_keyword.startswith("4d"):
+                token_pattern = re.escape(lowered_keyword)
+                if re.search(rf"(?<![a-z0-9_]){token_pattern}(?![a-z0-9_])", lowered_query):
+                    matched = True
+                    break
+            elif lowered_keyword in lowered_query:
+                matched = True
+                break
+        if matched:
             special_types.append(hall_key)
 
     if not special_types:
@@ -942,6 +957,248 @@ def _specialty_fallback_run(req, poi_candidates=None):
 
     def normalize_place_text(value):
         return re.sub(r"[\W_]+", "", str(value or "").casefold())
+
+    city_name_short = normalize_place_text(city_name)
+    city_name_full = normalize_place_text(f"{city_name}市")
+    city_prefixes = sorted({city_name_short, city_name_full}, key=len, reverse=True)
+    chinese_address_number_chars = "零〇一二两三四五六七八九十百千万"
+    chinese_address_digits = {
+        "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3,
+        "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+    }
+    chinese_address_number = re.compile(r"[0-9零〇一二两三四五六七八九十百千万]+")
+    address_number_units = "号栋座层室楼"
+    address_road_suffixes = ("大道", "大街", "路", "街", "道", "巷", "弄")
+    cinema_name_suffix = re.compile(
+        r"^(?:总店|分店|[\u4e00-\u9fff]{2,6}?(?:新区|区|县|分店|店)|"
+        r"[a-z0-9]{2,12}(?:分店|店)|旗舰(?:店)?|国际影城|电影院|电影城|影城|影院)"
+    )
+    cinema_name_markers = ("国际影城", "电影院", "电影城", "影城", "影院")
+    street_name_prefix = re.compile(r"^(?:大道|大街|[东南西北中]?路|街|道|巷|弄)")
+    street_address_prefix = re.compile(
+        r"^(?:大道|大街|[东南西北中]?路|街|道|巷|弄)([\u4e00-\u9fff]{0,12}?)(?=\d)"
+    )
+    complete_address_number = re.compile(
+        r"\d+(?:-\d+)?(?:号|栋|座|层|室|楼)?$"
+    )
+    floor_address_suffix = re.compile(r"^(?:楼)?\d+(?:层|楼)(?:\d+室)?")
+
+    def normalize_chinese_address_number(match):
+        value = match.group(0)
+        suffix = match.string[match.end():]
+        is_address_number = (
+            not suffix
+            or suffix[0] in address_number_units
+            or suffix[0] == "-"
+        )
+        is_road_number = any(suffix.startswith(item) for item in address_road_suffixes) and (
+            any(char in "十百千万" for char in value)
+            or len(value) == 1
+            or any(char in "零〇" for char in value)
+            or any(char.isdigit() for char in value)
+        )
+        if not is_address_number and not is_road_number:
+            return value
+
+        scale_positions = [index for index, char in enumerate(value) if char in "百千万"]
+        if (
+            value[-1] in chinese_address_digits
+            and value[-1] not in "零〇"
+            and scale_positions
+        ):
+            last_scale = scale_positions[-1]
+            if not any(char in "零〇十" for char in value[last_scale + 1:-1]):
+                return value
+
+        if not any(char in "十百千万" for char in value):
+            digits = "".join(
+                str(chinese_address_digits[char]) if char in chinese_address_digits else char
+                for char in value
+            )
+            return digits.lstrip("0") or "0"
+
+        total = 0
+        section = 0
+        number = 0
+        previous_digit = False
+        for char in value:
+            if char in chinese_address_digits:
+                digit = chinese_address_digits[char]
+                number = number * 10 + digit if previous_digit else digit
+                previous_digit = True
+            elif char.isascii() and char.isdigit():
+                digit = int(char)
+                number = number * 10 + digit if previous_digit else digit
+                previous_digit = True
+            elif char in "十百千":
+                unit = {"十": 10, "百": 100, "千": 1000}[char]
+                section += (number or 1) * unit
+                number = 0
+                previous_digit = False
+            elif char == "万":
+                total += (section + number or 1) * 10000
+                section = 0
+                number = 0
+                previous_digit = False
+        return str(total + section + number)
+
+    def starts_with_street_address(value):
+        match = street_address_prefix.match(value)
+        if not match:
+            return False
+        road_name = match.group(1)
+        administrative_terms = ("区", "县", "镇", "乡", "村", "社区")
+        return not any(term in road_name for term in administrative_terms)
+
+    def is_number_continuation(value):
+        if not value:
+            return False
+        char = value[0]
+        return (
+            char.isdigit()
+            or char == "-"
+            or char in "之附甲乙丙丁"
+            or char in chinese_address_number_chars
+            or (char.isascii() and char.isalpha())
+        )
+
+    def is_floor_address_suffix(value):
+        if value.startswith("-"):
+            value = value[1:]
+        match = floor_address_suffix.match(value)
+        if not match:
+            return False
+        remainder = value[match.end():]
+        return (
+            not re.search(r"\d", remainder)
+            and not is_number_continuation(remainder)
+            and not any(char.isascii() and char.isalnum() for char in remainder)
+        )
+
+    def normalize_cinema_name(value):
+        original = normalize_place_text(value)
+        name = original
+        changed = False
+        while name:
+            prefix = next((item for item in city_prefixes if item and name.startswith(item)), None)
+            if not prefix:
+                break
+            shortened = name[len(prefix):]
+            if len(shortened) < 3:
+                return name if changed else original
+            if street_name_prefix.match(shortened):
+                if prefix == city_name_full:
+                    return city_name_short + shortened
+                if changed:
+                    return name
+                return name if changed else original
+            name = shortened
+            changed = True
+
+        for prefix in city_prefixes:
+            if not prefix:
+                continue
+            position = name.find(prefix)
+            if position <= 0:
+                continue
+            suffix = name[position + len(prefix):]
+            if street_name_prefix.match(suffix):
+                continue
+            if suffix.startswith(prefix):
+                remainder = suffix
+                while remainder.startswith(prefix):
+                    remainder = remainder[len(prefix):]
+                if street_name_prefix.match(remainder):
+                    shortened = name[:position] + suffix
+                    if len(shortened) >= 3:
+                        return shortened
+                    continue
+                suffix = remainder
+            if any(name[:position].endswith(marker) for marker in cinema_name_markers):
+                shortened = name[:position] + suffix
+                if len(shortened) >= 3:
+                    return shortened
+            if cinema_name_suffix.match(suffix):
+                shortened = name[:position] + suffix
+                if len(shortened) >= 3:
+                    return shortened
+        return name
+
+    def normalize_address(value):
+        address = unicodedata.normalize("NFKC", str(value or "").casefold()).translate(
+            str.maketrans({
+                "－": "-", "—": "-", "–": "-", "−": "-", "﹣": "-",
+                "‐": "-", "‑": "-", "‒": "-",
+            })
+        )
+        address_number_chars = f"0-9{chinese_address_number_chars}"
+        address = re.sub(
+            rf"(?<=[号栋座层室楼])\s*[/·・.]\s*(?=[{address_number_chars}]+(?:层|楼|室))",
+            "",
+            address,
+        )
+        address = re.sub(
+            rf"(?<=[{address_number_chars}号栋座层室楼])\s*[/·・.]\s*(?=[{address_number_chars}])",
+            "-",
+            address,
+        )
+        address = chinese_address_number.sub(normalize_chinese_address_number, address)
+        address = re.sub(r"[^0-9a-z\u4e00-\u9fff-]+", "", address)
+        while address:
+            if city_name_full and address.startswith(city_name_full):
+                remainder = address[len(city_name_full):]
+                if remainder.startswith(city_name_short):
+                    after_city = remainder[len(city_name_short):]
+                    if starts_with_street_address(after_city):
+                        return remainder
+                    address = remainder
+                    continue
+                if starts_with_street_address(remainder):
+                    return city_name_short + remainder
+                address = remainder
+                continue
+            if city_name_short and address.startswith(city_name_short):
+                remainder = address[len(city_name_short):]
+                if remainder.startswith(city_name_full) or remainder.startswith(city_name_short):
+                    address = remainder
+                    continue
+                if starts_with_street_address(remainder):
+                    return address
+                return remainder
+            return address
+        return address
+
+    def addresses_match(first, second):
+        first = normalize_address(first)
+        second = normalize_address(second)
+        if not first or not second:
+            return False
+        if first == second:
+            return True
+        shorter, longer = sorted((first, second), key=len)
+        number_match = complete_address_number.search(shorter)
+        if (
+            not number_match
+            or len(shorter[:number_match.start()]) < 3
+            or not longer.startswith(shorter)
+        ):
+            return False
+        extension = longer[len(shorter):]
+        if extension:
+            if shorter[-1] in address_number_units and is_floor_address_suffix(extension):
+                return True
+            if shorter[-1].isdigit() and extension[0] in address_number_units:
+                suffix_after_unit = extension[1:]
+                if is_floor_address_suffix(suffix_after_unit):
+                    return True
+                if is_number_continuation(suffix_after_unit) or re.search(r"\d", suffix_after_unit):
+                    return False
+                extension = suffix_after_unit
+            if shorter[-1] in "层楼" and re.fullmatch(r"\d+室", extension):
+                return True
+            if is_number_continuation(extension) or re.search(r"\d", extension):
+                return False
+        return True
 
     radius_m = req.get("radius_m", 3000)
     local_places = set()
@@ -957,8 +1214,8 @@ def _specialty_fallback_run(req, poi_candidates=None):
             continue
         if distance_m < 0 or requested_radius < 0 or distance_m > requested_radius:
             continue
-        name = normalize_place_text(poi.get("name"))
-        address = normalize_place_text(poi.get("address"))
+        name = normalize_cinema_name(poi.get("name"))
+        address = str(poi.get("address") or "")
         if name and address:
             local_places.add((name, address))
     if not local_places:
@@ -976,17 +1233,14 @@ def _specialty_fallback_run(req, poi_candidates=None):
         cinemas = []
 
     def matches_local_place(cinema):
-        name = normalize_place_text(cinema.get("name"))
-        address = normalize_place_text(cinema.get("address"))
+        name = normalize_cinema_name(cinema.get("name"))
+        address = str(cinema.get("address") or "")
         if not name or not address:
             return False
         for local_name, local_address in local_places:
             if name != local_name:
                 continue
-            if address == local_address:
-                return True
-            shorter, longer = sorted((address, local_address), key=len)
-            if len(shorter) >= 10 and shorter in longer:
+            if addresses_match(address, local_address):
                 return True
         return False
 
